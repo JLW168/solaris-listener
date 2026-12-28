@@ -1,5 +1,5 @@
 /**
- * ABA PayWay Telegram Group Listener Bridge — Strict Whitelist & Zero-Overlap Edition v2.4 (listener.mjs)
+ * ABA PayWay Telegram Group Listener Bridge — Strict Whitelist & Zero-Overlap Edition v2.5 (listener.mjs)
  * Synchronized 1:1 with Solaris Cafe `index.html` Application Workspace.
  *
  * Root-Cause Fixes for Render `RPCError: 406: AUTH_KEY_DUPLICATED`:
@@ -13,6 +13,23 @@
  *      status to Firestore `system_settings/aba_live_feed` and `/`, and avoids hammering Telegram.
  *   4. Reduced Background Sweep Pressure:
  *      Relies on instant `NewMessage` push events with a safe 15s fallback sweep to avoid FLOOD_WAIT.
+ *
+ * New in v2.5:
+ *   5. The live feed document keeps only the newest 35 payments. Before, old payments were never removed,
+ *      so the document grew until Firestore's 1 MB limit, and every open device downloaded it again every 45s.
+ *   6. A payment is only ever CREATED, never overwritten. Before, a restart or a retry could reset
+ *      `claimedByOrderId` to null, which made a used payment look unused.
+ *   7. Heartbeat moved to its own document (`system_settings/aba_listener_status`), every 5 minutes.
+ *      Chat IDs are watched live instead of re-reading all shops and secrets every 45s.
+ *   8. If Telegram cannot be reached, it keeps trying by itself (before, one failed start stopped it until a restart),
+ *      and a connection that has gone silent is rebuilt.
+ *   9. Payment messages must come from the PayWay bot. A copied or typed message in the group is ignored.
+ *  10. Payment times are read as Cambodia time (UTC+7) on any server.
+ *
+ * Optional environment variables:
+ *   PAYWAY_BOT_USERNAME   default PayWayByABA_bot
+ *   PAYWAY_SENDER_CHECK   set to "off" to accept payment messages from anyone (not recommended)
+ *   LISTENER_KEY          if set, /recent and /events need ?key=... (they show payer names and amounts)
  */
 import http from "node:http";
 import crypto from "node:crypto";
@@ -23,7 +40,7 @@ import { initializeApp, applicationDefault, cert } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 
 const INSTANCE_ID = `${process.env.RENDER_INSTANCE_ID || "local"}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
-const LISTENER_VERSION = "v2.4-zero-overlap";
+const LISTENER_VERSION = "v2.5-zero-overlap";
 
 // 1. Initialize Firebase Admin SDK (Cloud Env or Local serviceAccountKey.json)
 const serviceAccountEnv =
@@ -54,6 +71,11 @@ let client = null;
 let heartbeatInterval = null;
 let sweepInterval = null;
 let leaseUnsub = null;
+let isSessionRevoked = false;
+let lastTelegramOkMs = 0;
+let blockedMessageCount = 0;
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // 2. Helper to normalize any Telegram Chat ID (strips -100 or - prefix for canonical comparison)
 function normalizeChatId(idInput) {
@@ -96,48 +118,48 @@ registerAllowedChatIdsFromString(rawEnvTargetChats);
 
 let lastDialogRefreshMs = 0;
 
-// Dynamic sync from Firestore `shops` and `payway_secrets`
+// Watches `shops` and `payway_secrets` live, so a new Chat ID is picked up at once and nothing is read again until it changes
+function registerChatIdsFromDoc(d) {
+  registerAllowedChatIdsFromString(d.khqrConfig?.paywayChatId);
+  registerAllowedChatIdsFromString(d.paywayChatId);
+  registerAllowedChatIdsFromString(d.khqrConfigBackup?.paywayChatId);
+}
+
+function watchAllowedChatIds(collectionName) {
+  if (isShuttingDown) return Promise.resolve();
+  return new Promise((resolve) => {
+    db.collection(collectionName).onSnapshot(
+      (snap) => {
+        const beforeSize = allowedChatIdsSet.size;
+        snap.docChanges().forEach((change) => {
+          if (change.type !== "removed") registerChatIdsFromDoc(change.doc.data() || {});
+        });
+        const addedCount = allowedChatIdsSet.size - beforeSize;
+        if (addedCount > 0) {
+          console.log(
+            `🔄 Synced +${addedCount} new PayWay Chat ID(s) from Firestore! Total watched groups: ${allowedChatIdsSet.size}`
+          );
+          lastDialogRefreshMs = 0;
+        }
+        resolve();
+      },
+      (e) => {
+        console.warn(`Firestore Chat ID watch warning (${collectionName}):`, e.message);
+        resolve();
+        setTimeout(() => watchAllowedChatIds(collectionName), 60000);
+      }
+    );
+  });
+}
+
 async function syncAllowedChatIdsFromFirestore() {
   if (String(process.env.PAYWAY_STRICT_ENV_ONLY || "").toLowerCase() === "true") {
     return;
   }
-  try {
-    const [shopsSnap, secretsSnap] = await Promise.all([
-      db.collection("shops").get().catch(() => null),
-      db.collection("payway_secrets").get().catch(() => null),
-    ]);
-
-    const beforeSize = allowedChatIdsSet.size;
-
-    if (shopsSnap) {
-      shopsSnap.forEach((docSnap) => {
-        const d = docSnap.data() || {};
-        if (d.khqrConfig?.paywayChatId) {
-          registerAllowedChatIdsFromString(d.khqrConfig.paywayChatId);
-        }
-      });
-    }
-
-    if (secretsSnap) {
-      secretsSnap.forEach((docSnap) => {
-        const d = docSnap.data() || {};
-        if (d.paywayChatId) registerAllowedChatIdsFromString(d.paywayChatId);
-        if (d.khqrConfigBackup?.paywayChatId) {
-          registerAllowedChatIdsFromString(d.khqrConfigBackup.paywayChatId);
-        }
-      });
-    }
-
-    const addedCount = allowedChatIdsSet.size - beforeSize;
-    if (addedCount > 0) {
-      console.log(
-        `🔄 Synced +${addedCount} new PayWay Chat ID(s) from Firestore! Total watched groups: ${allowedChatIdsSet.size}`
-      );
-      lastDialogRefreshMs = 0;
-    }
-  } catch (e) {
-    console.warn("Firestore Chat ID sync warning:", e.message);
-  }
+  await Promise.race([
+    Promise.all([watchAllowedChatIds("shops"), watchAllowedChatIds("payway_secrets")]),
+    wait(10000),
+  ]);
 }
 
 const isChatAllowed = (chatIdStr) => {
@@ -148,6 +170,45 @@ const isChatAllowed = (chatIdStr) => {
   if (!stripped) return false;
   return allowedChatIdsSet.has(stripped);
 };
+
+// 2b. Payment messages must come from the PayWay bot itself (or be forwarded from it).
+// Any group member can type a text that looks like a payment. The check starts for a group only after a real
+// PayWay bot message was seen there, so a wrong bot name can never silently block real payments.
+const PAYWAY_BOT_USERNAME = String(process.env.PAYWAY_BOT_USERNAME || "PayWayByABA_bot").trim().replace(/^@/, "");
+const isSenderCheckOn = String(process.env.PAYWAY_SENDER_CHECK || "").toLowerCase() !== "off";
+let paywayBotId = null;
+const chatsWithPaywayBot = new Set();
+const warnedChats = new Set();
+const blockedMessageKeys = new Set();
+
+function isFromPaywayBot(message) {
+  if (!paywayBotId || !message) return false;
+  const ids = [message.senderId, message.fromId?.userId, message.fwdFrom?.fromId?.userId];
+  return ids.some((id) => id !== undefined && id !== null && String(id) === paywayBotId);
+}
+
+function isSenderTrusted(message, chatIdStr) {
+  if (!isSenderCheckOn) return true;
+  const chat = normalizeChatId(chatIdStr);
+  if (isFromPaywayBot(message)) {
+    chatsWithPaywayBot.add(chat);
+    return true;
+  }
+  if (chatsWithPaywayBot.has(chat)) {
+    const key = `${chat}:${message?.id}`;
+    if (blockedMessageKeys.has(key)) return false; // the sweep sees the same message again every 15s
+    blockedMessageKeys.add(key);
+    if (blockedMessageKeys.size > 500) blockedMessageKeys.delete(blockedMessageKeys.values().next().value);
+    blockedMessageCount++;
+    console.warn(`🚫 Ignored a payment-like message in chat ${chat}: it was not sent by @${PAYWAY_BOT_USERNAME}.`);
+    return false;
+  }
+  if (!warnedChats.has(chat)) {
+    warnedChats.add(chat);
+    console.warn(`⚠️ Chat ${chat}: no message from @${PAYWAY_BOT_USERNAME} seen yet, so the sender is not checked there.`);
+  }
+  return true;
+}
 
 // 3. In-Memory Ring Buffer & SSE Clients for <5ms Instant Delivery
 const recentPaymentsBuffer = [];
@@ -180,7 +241,23 @@ const httpServer = http
       return;
     }
 
-    if (req.url === "/events") {
+    const requestUrl = new URL(req.url, "http://localhost");
+    const path = requestUrl.pathname;
+    const requiredKey = String(process.env.LISTENER_KEY || "").trim();
+    if (requiredKey && (path === "/events" || path === "/recent") && requestUrl.searchParams.get("key") !== requiredKey) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "Missing or wrong key." }));
+      return;
+    }
+
+    // For an uptime monitor: answers 503 while payments are not being watched
+    if (path === "/health") {
+      res.writeHead(listenerStatus === "CONNECTED" ? 200 : 503, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ ok: listenerStatus === "CONNECTED", status: listenerStatus }));
+      return;
+    }
+
+    if (path === "/events") {
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache, no-transform",
@@ -192,7 +269,7 @@ const httpServer = http
       return;
     }
 
-    if (req.url === "/recent") {
+    if (path === "/recent") {
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(
         JSON.stringify({
@@ -226,63 +303,52 @@ const httpServer = http
   });
 
 // 5. Status & Heartbeat Publisher to Firestore
+// The heartbeat has its own document. `aba_live_feed` is sent to every open POS, so it changes only for payments and status changes.
 async function publishListenerStatus(statusOverride = null, errorOverride = null) {
+  const isStatusChange = statusOverride !== null && statusOverride !== listenerStatus;
   if (statusOverride) listenerStatus = statusOverride;
   if (errorOverride !== null) lastErrorMsg = errorOverride;
+  const statusPayload = {
+    listenerHeartbeatAt: Date.now(),
+    listenerVersion: LISTENER_VERSION,
+    listenerInstanceId: INSTANCE_ID,
+    listenerStatus,
+    listenerLastError: lastErrorMsg || null,
+    watchedChatIdsCount: allowedChatIdsSet.size,
+    watchedChatIds: Array.from(allowedChatIdsSet).map((id) => `-100${id}`),
+  };
+  const settings = db.collection("system_settings");
   try {
-    await db
-      .collection("system_settings")
-      .doc("aba_live_feed")
-      .set(
-        {
-          listenerHeartbeatAt: Date.now(),
-          listenerVersion: LISTENER_VERSION,
-          listenerInstanceId: INSTANCE_ID,
-          listenerStatus,
-          listenerLastError: lastErrorMsg || null,
-          watchedChatIdsCount: allowedChatIdsSet.size,
-          watchedChatIds: Array.from(allowedChatIdsSet).map((id) => `-100${id}`),
-        },
-        { merge: true }
-      );
-  } catch (e) {}
+    await settings.doc("aba_listener_status").set({ ...statusPayload, blockedMessageCount }, { merge: true });
+    if (isStatusChange) await settings.doc("aba_live_feed").set(statusPayload, { merge: true });
+  } catch (e) {
+    console.warn("Status publish warning:", e.message || e);
+  }
 }
 
-async function prewarmFirestoreChannel(isInitial = false) {
+async function loadRecentPayments() {
   try {
-    const tasks = [publishListenerStatus(), syncAllowedChatIdsFromFirestore()];
-
-    if (isInitial) {
-      tasks.push(
-        db
-          .collection("aba_payments")
-          .orderBy("receivedAt", "desc")
-          .limit(60)
-          .get()
-          .then((snap) => {
-            snap.forEach((docSnap) => {
-              const d = docSnap.data() || {};
-              const id = String(d.trxId || docSnap.id).trim();
-              if (id) {
-                savedTrxMemory.add(id);
-                liveFeedMapMemory[id] = d;
-              }
-            });
-          })
-          .catch(() => {})
-      );
-    }
-
-    await Promise.all(tasks);
-  } catch (e) {}
+    const snap = await db.collection("aba_payments").orderBy("receivedAt", "desc").limit(60).get();
+    snap.forEach((docSnap) => {
+      const d = docSnap.data() || {};
+      const id = String(d.trxId || docSnap.id).trim();
+      if (id) {
+        savedTrxMemory.add(id);
+        liveFeedMapMemory[id] = d;
+      }
+    });
+  } catch (e) {
+    console.warn("Recent payments load warning:", e.message || e);
+  }
 }
 
 // 6. Minute-Granularity Timestamp Alignment Helper (Synchronized with index.html)
 function parseAbaPaidAtToMs(paidAtStr, referenceMs = Date.now()) {
   if (!paidAtStr || typeof paidAtStr !== "string") return referenceMs;
   const clean = paidAtStr.trim();
-  const refDate = new Date(referenceMs);
-  const currentYear = refDate.getFullYear();
+  // ABA writes Cambodia time (UTC+7, no daylight saving). Servers normally run in UTC, which moved every payment time by 7 hours.
+  const CAMBODIA_OFFSET_MS = 7 * 60 * 60 * 1000;
+  const currentYear = new Date(referenceMs + CAMBODIA_OFFSET_MS).getUTCFullYear();
 
   const match = clean.match(
     /^([A-Za-z]{3,9})\s+(\d{1,2})(?:,\s*(\d{4}))?,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i
@@ -302,10 +368,10 @@ function parseAbaPaidAtToMs(paidAtStr, referenceMs = Date.now()) {
       if (ampm === "PM" && hours < 12) hours += 12;
       if (ampm === "AM" && hours === 12) hours = 0;
 
-      const constructed = new Date(year, mIdx, day, hours, mins, secs, 0);
+      const constructed = new Date(Date.UTC(year, mIdx, day, hours, mins, secs, 0) - CAMBODIA_OFFSET_MS);
       if (!isNaN(constructed.getTime())) {
         if (!match[3] && constructed.getTime() - referenceMs > 60 * 24 * 60 * 60 * 1000) {
-          constructed.setFullYear(year - 1);
+          constructed.setUTCFullYear(constructed.getUTCFullYear() - 1);
         }
         if (!hasSecs) {
           const diffMs = referenceMs - constructed.getTime();
@@ -431,56 +497,57 @@ async function saveParsedPaymentToFirestore(parsed, chatIdStr, msgDateMs = Date.
       : Date.now();
   const cleanChatId = formatCanonicalChatId(chatIdStr);
 
-  const existingClaim = liveFeedMapMemory[trxId]?.claimedByOrderId || null;
-
   const docPayload = {
     ...parsed,
     chatId: cleanChatId,
     receivedAt: effectiveReceivedAt,
-    claimedByOrderId: existingClaim,
+    claimedByOrderId: null,
   };
+
+  // 1) The payment itself. `create` fails if it already exists, so an order's claim on it can never be wiped.
+  try {
+    await db.collection("aba_payments").doc(trxId).create(docPayload);
+  } catch (e) {
+    if (e.code === 6 || /ALREADY_EXISTS/i.test(String(e.message || ""))) return false; // saved earlier: nothing to do
+    savedTrxMemory.delete(trxId); // the 15s sweep will try again
+    console.error("Firestore write error:", e.message || e);
+    return false;
+  }
 
   recentPaymentsBuffer.unshift(docPayload);
   if (recentPaymentsBuffer.length > 50) recentPaymentsBuffer.pop();
   broadcastToSseClients(docPayload);
 
-  liveFeedMapMemory[trxId] = docPayload;
-  const allFeedEntries = Object.values(liveFeedMapMemory).sort(
-    (a, b) => Number(b.receivedAt || 0) - Number(a.receivedAt || 0)
+  const elapsedMs = Math.round(performance.now() - writeStartMs);
+  console.log(
+    `⚡ [ABA VERIFIED -> CLOUD in ${elapsedMs}ms] Chat: ${cleanChatId} | Trx: ${trxId} | ${parsed.currency} ${parsed.amount} | ${parsed.payerName} (${parsed.maskedAccount}) via ${parsed.paymentChannel} [${parsed.sourceBank}] at ${parsed.merchantName} | APV: ${parsed.apv}`
   );
+
+  // 2) The live feed: only the newest 35. `mergeFields` replaces the whole list; `merge: true` kept every old payment forever.
+  liveFeedMapMemory[trxId] = docPayload;
+  const newest = Object.values(liveFeedMapMemory)
+    .filter((item) => item && item.trxId)
+    .sort((a, b) => Number(b.receivedAt || 0) - Number(a.receivedAt || 0))
+    .slice(0, 35);
   const prunedPaymentsMap = {};
-  allFeedEntries.slice(0, 35).forEach((item) => {
-    if (item && item.trxId) {
-      prunedPaymentsMap[String(item.trxId).trim()] = item;
-    }
+  newest.forEach((item) => {
+    prunedPaymentsMap[String(item.trxId).trim()] = item;
   });
-
+  Object.keys(liveFeedMapMemory).forEach((id) => {
+    if (!prunedPaymentsMap[id]) delete liveFeedMapMemory[id];
+  });
   try {
-    await Promise.all([
-      db.collection("aba_payments").doc(trxId).set(docPayload, { merge: true }),
-      db
-        .collection("system_settings")
-        .doc("aba_live_feed")
-        .set(
-          {
-            lastUpdated: Date.now(),
-            latestPayment: docPayload,
-            payments: prunedPaymentsMap,
-          },
-          { merge: true }
-        ),
-    ]);
-
-    const elapsedMs = Math.round(performance.now() - writeStartMs);
-    console.log(
-      `⚡ [ABA VERIFIED -> CLOUD in ${elapsedMs}ms] Chat: ${cleanChatId} | Trx: ${trxId} | ${parsed.currency} ${parsed.amount} | ${parsed.payerName} (${parsed.maskedAccount}) via ${parsed.paymentChannel} [${parsed.sourceBank}] at ${parsed.merchantName} | APV: ${parsed.apv}`
-    );
-    return true;
+    await db
+      .collection("system_settings")
+      .doc("aba_live_feed")
+      .set(
+        { lastUpdated: Date.now(), latestPayment: docPayload, payments: prunedPaymentsMap },
+        { mergeFields: ["lastUpdated", "latestPayment", "payments"] }
+      );
   } catch (e) {
-    savedTrxMemory.delete(trxId);
-    console.error("Firestore write error:", e.message || e);
-    return false;
+    console.warn("Live feed write warning (the payment itself is saved):", e.message || e);
   }
+  return true;
 }
 
 // 9. Graceful Disconnect & Shutdown Routine (Prevents AUTH_KEY_DUPLICATED on Render rolling deploys)
@@ -533,6 +600,8 @@ process.on("SIGINT", async () => {
 async function handleFatalAuthError(err) {
   const msg = String(err?.errorMessage || err?.message || err || "");
   if (/AUTH_KEY_DUPLICATED|AUTH_KEY_UNREGISTERED|SESSION_REVOKED|USER_DEACTIVATED/i.test(msg)) {
+    if (isSessionRevoked) return true;
+    isSessionRevoked = true;
     console.error("==================================================================");
     console.error(`❌ TELEGRAM SESSION ERROR: ${msg}`);
     console.error("   ACTION REQUIRED:");
@@ -541,7 +610,6 @@ async function handleFatalAuthError(err) {
     console.error("   3. NEVER use the same TG_SESSION in a browser or second server at the same time.");
     console.error("==================================================================");
     await publishListenerStatus("SESSION_REVOKED", `${msg}: Generate a fresh TG_SESSION with login.mjs and update Render env.`);
-    if (heartbeatInterval) clearInterval(heartbeatInterval);
     if (sweepInterval) clearInterval(sweepInterval);
     try {
       if (client) await client.disconnect();
@@ -567,14 +635,14 @@ async function acquireSingleActiveLease() {
   listenerStatus = "HANDOFF_WAIT";
 
   let previousInstanceId = null;
-  let previousWasRecent = false;
   try {
     const snap = await leaseRef.get();
     if (snap.exists) {
       const d = snap.data() || {};
-      if (d.activeInstanceId && d.activeInstanceId !== INSTANCE_ID) {
+      // Wait for any previous instance that has not said goodbye. The old check only waited if it had STARTED
+      // less than 2 minutes ago, so a listener that had run for days was never waited for.
+      if (d.activeInstanceId && d.activeInstanceId !== INSTANCE_ID && d.lastDisconnectedInstanceId !== d.activeInstanceId) {
         previousInstanceId = d.activeInstanceId;
-        previousWasRecent = Date.now() - Number(d.updatedAt || 0) < 120000;
       }
     }
   } catch (e) {}
@@ -588,11 +656,11 @@ async function acquireSingleActiveLease() {
     { merge: true }
   );
 
-  // If a previous container was recently active, wait up to 4.5s for it to confirm disconnect
-  if (previousInstanceId && previousWasRecent) {
+  // Wait up to 10s for it to confirm disconnect
+  if (previousInstanceId) {
     console.log(`⏳ Waiting for previous instance (${previousInstanceId}) to release Telegram session...`);
     const waitStart = Date.now();
-    while (Date.now() - waitStart < 4500) {
+    while (Date.now() - waitStart < 10000) {
       await new Promise((r) => setTimeout(r, 500));
       try {
         const checkSnap = await leaseRef.get();
@@ -604,7 +672,12 @@ async function acquireSingleActiveLease() {
     }
   }
 
-  // Listen for future newer deployments taking over the lease
+  watchLease(leaseRef);
+}
+
+// Listens for a newer deployment taking over. Starts again if the watch itself fails, otherwise two listeners could run at once.
+function watchLease(leaseRef) {
+  if (isShuttingDown) return;
   leaseUnsub = leaseRef.onSnapshot(
     async (snap) => {
       if (!snap.exists || isShuttingDown) return;
@@ -615,165 +688,208 @@ async function acquireSingleActiveLease() {
         await disconnectTelegramCleanly("LEASE_YIELDED_TO_NEW_DEPLOY");
       }
     },
-    () => {}
+    (e) => {
+      console.warn("Lease watch warning:", e.message || e);
+      setTimeout(() => watchLease(leaseRef), 30000);
+    }
   );
 }
 
-// 11. Main Boot Sequence
+// 11. One Telegram session: connect, listen, sweep. Returns when the connection has gone silent and must be rebuilt.
 const apiId = Number(process.env.TG_API_ID);
 const apiHash = String(process.env.TG_API_HASH || "").trim();
 const sessionStr = String(process.env.TG_SESSION || "").trim();
 
+const SWEEP_MS = Number(process.env.SWEEP_MS || 15000);
+const SILENT_LIMIT_MS = Number(process.env.SILENT_LIMIT_MS || 4 * 60 * 1000);
+const HEARTBEAT_MS = 5 * 60 * 1000;
+
+// A message counts as "now" when it is less than 2 minutes old, otherwise its own time is used
+function effectiveMessageMs(dateSeconds) {
+  const serverMs = dateSeconds ? Number(dateSeconds) * 1000 : Date.now();
+  return Math.abs(Date.now() - serverMs) < 120000 ? Date.now() : serverMs;
+}
+
+async function handleIncomingMessage(message, chatIdStr) {
+  const text = message?.message || message?.text || "";
+  if (!text || typeof text !== "string" || !isChatAllowed(chatIdStr)) return;
+  const effectiveMs = effectiveMessageMs(message.date);
+  const parsed = parseABAPayWay(text, effectiveMs);
+  if (!parsed || !isSenderTrusted(message, chatIdStr)) return;
+  await saveParsedPaymentToFirestore(parsed, chatIdStr, effectiveMs);
+}
+
+async function runTelegramSession() {
+  const session = new TelegramClient(new StringSession(sessionStr), apiId, apiHash, {
+    connectionRetries: 5,
+    retryDelay: 2000,
+    autoReconnect: true,
+    useWSS: false,
+  });
+  client = session;
+  session.setLogLevel("error");
+
+  await session.connect();
+  const isAuth = await session.checkAuthorization();
+  if (!isAuth) {
+    throw new Error("AUTH_KEY_UNREGISTERED: TG_SESSION is not authorized.");
+  }
+
+  if (isSenderCheckOn && !paywayBotId) {
+    try {
+      const bot = await session.getEntity(PAYWAY_BOT_USERNAME);
+      if (bot?.id) paywayBotId = String(bot.id);
+    } catch (e) {
+      console.warn(`⚠️ Could not look up @${PAYWAY_BOT_USERNAME} (${e.message || e}). Senders are not checked for now.`);
+    }
+  }
+
+  lastTelegramOkMs = Date.now();
+  await publishListenerStatus("CONNECTED", "");
+  console.log("==================================================================");
+  console.log(`⚡ Connected to Telegram MTProto (${LISTENER_VERSION} | Instance: ${INSTANCE_ID})!`);
+  console.log(
+    `   Strictly Watching ${allowedChatIdsSet.size} Normalized PayWay Chat ID(s):`,
+    Array.from(allowedChatIdsSet).join(", ")
+  );
+  console.log("==================================================================");
+
+  // REAL-TIME EVENT LISTENER (Instant Push)
+  session.addEventHandler(async (ev) => {
+    try {
+      if (isShuttingDown || client !== session) return;
+      const peer = ev.message?.peerId;
+      const rawPeerId =
+        ev.chatId ||
+        ev.message?.chatId ||
+        (peer?.channelId ? `-100${peer.channelId}` : peer?.chatId ? `-${peer.chatId}` : "");
+      await handleIncomingMessage(ev.message, String(rawPeerId || ""));
+    } catch (err) {
+      console.warn("Message handler warning:", err.message || err);
+    }
+  }, new NewMessage({}));
+
+  // RAW MTPROTO UPDATE FALLBACK
+  session.addEventHandler(async (update) => {
+    try {
+      if (isShuttingDown || client !== session) return;
+      const wrapped = update?.message || update?.newMessage?.message;
+      const msgObj = typeof wrapped === "string" ? update : wrapped;
+      if (!msgObj) return;
+      const peer = msgObj.peerId || update?.peerId;
+      const rawPeerId = peer?.channelId
+        ? `-100${peer.channelId}`
+        : peer?.chatId
+        ? `-${peer.chatId}`
+        : "";
+      await handleIncomingMessage(msgObj, rawPeerId);
+    } catch (err) {
+      console.warn("Raw update handler warning:", err.message || err);
+    }
+  });
+
+  // SAFETY-NET HISTORY SWEEP (Every 15s to prevent FLOOD_WAIT while catching any missed messages)
+  let cachedTargetDialogs = [];
+  let isSweeping = false;
+
+  async function syncRecentGroupHistory(isInitialBoot = false) {
+    if (isSweeping || isShuttingDown || client !== session) return;
+    isSweeping = true;
+    try {
+      const now = Date.now();
+      if (isInitialBoot || cachedTargetDialogs.length === 0 || now - lastDialogRefreshMs > 180000) {
+        const dialogs = await session.getDialogs({ limit: 100 });
+        cachedTargetDialogs = dialogs.filter((d) => {
+          const dialogIdStr = String(d.id || "");
+          return (d.isGroup || d.isChannel) && isChatAllowed(dialogIdStr);
+        });
+        lastDialogRefreshMs = now;
+        lastTelegramOkMs = Date.now();
+        if (isInitialBoot) {
+          console.log(
+            `📡 Active Dialog Sweep strictly locked onto ${cachedTargetDialogs.length} Whitelisted Group(s):`,
+            cachedTargetDialogs.map((d) => `${d.title} (${d.id})`).join(" | ")
+          );
+        }
+      }
+
+      await Promise.all(
+        cachedTargetDialogs.map(async (d) => {
+          try {
+            if (isShuttingDown || client !== session) return;
+            const dialogIdStr = String(d.id || "");
+            // The first sweep looks further back, to catch payments that arrived while the listener was off
+            const messages = await session.getMessages(d.entity, { limit: isInitialBoot ? 30 : 8 });
+            lastTelegramOkMs = Date.now();
+            // First learn whether the real PayWay bot posts in this group, then judge the messages
+            if (messages.some(isFromPaywayBot)) chatsWithPaywayBot.add(normalizeChatId(dialogIdStr));
+            for (const msg of messages) await handleIncomingMessage(msg, dialogIdStr);
+          } catch (innerErr) {
+            if (await handleFatalAuthError(innerErr)) return;
+            console.warn(`Sweep warning (${d.title}):`, innerErr.message || innerErr);
+          }
+        })
+      );
+    } catch (err) {
+      const wasFatal = await handleFatalAuthError(err);
+      if (!wasFatal) console.warn("History sweep warning:", err.message || err);
+    } finally {
+      isSweeping = false;
+    }
+  }
+
+  syncRecentGroupHistory(true);
+  sweepInterval = setInterval(() => syncRecentGroupHistory(false), SWEEP_MS);
+
+  // Telegram can stop answering without any error. If nothing worked for 4 minutes, leave and build a new connection.
+  while (!isShuttingDown && !isSessionRevoked) {
+    await wait(Math.min(15000, SILENT_LIMIT_MS / 4));
+    if (Date.now() - lastTelegramOkMs > SILENT_LIMIT_MS) {
+      throw new Error(`Telegram has not answered for ${Math.round((Date.now() - lastTelegramOkMs) / 1000)}s`);
+    }
+  }
+}
+
+async function closeTelegramSession() {
+  if (sweepInterval) clearInterval(sweepInterval);
+  sweepInterval = null;
+  const old = client;
+  client = null;
+  if (old) await Promise.race([Promise.resolve(old.disconnect()).catch(() => {}), wait(8000)]);
+}
+
+// 12. Main Boot Sequence
 if (!apiId || !apiHash || !sessionStr) {
   console.error("Missing TG_API_ID, TG_API_HASH, or TG_SESSION in environment variables.");
   await publishListenerStatus("ERROR", "Missing TG_API_ID, TG_API_HASH, or TG_SESSION.");
 } else {
-  await prewarmFirestoreChannel(true);
-  await acquireSingleActiveLease();
-
-  if (!isShuttingDown) {
-    client = new TelegramClient(new StringSession(sessionStr), apiId, apiHash, {
-      connectionRetries: 5,
-      retryDelay: 2000,
-      autoReconnect: true,
-      useWSS: false,
-    });
-
-    client.setLogLevel("error");
-
+  await Promise.all([publishListenerStatus(), syncAllowedChatIdsFromFirestore(), loadRecentPayments()]);
+  heartbeatInterval = setInterval(() => publishListenerStatus(), HEARTBEAT_MS);
+  while (!isShuttingDown) {
     try {
-      await client.connect();
-      const isAuth = await client.checkAuthorization();
-      if (!isAuth) {
-        throw new Error("AUTH_KEY_UNREGISTERED: TG_SESSION is not authorized.");
-      }
-
-      await publishListenerStatus("CONNECTED", "");
-      console.log("==================================================================");
-      console.log(`⚡ Connected to Telegram MTProto (${LISTENER_VERSION} | Instance: ${INSTANCE_ID})!`);
-      console.log(
-        `   Strictly Watching ${allowedChatIdsSet.size} Normalized PayWay Chat ID(s):`,
-        Array.from(allowedChatIdsSet).join(", ")
-      );
-      console.log("==================================================================");
-
-      // REAL-TIME EVENT LISTENER (Instant Push)
-      client.addEventHandler(async (ev) => {
-        try {
-          if (isShuttingDown) return;
-          const rawMessage = ev.message?.message || ev.message?.text || "";
-          if (!rawMessage) return;
-
-          const peer = ev.message?.peerId;
-          const rawPeerId =
-            ev.chatId ||
-            ev.message?.chatId ||
-            (peer?.channelId ? `-100${peer.channelId}` : peer?.chatId ? `-${peer.chatId}` : "");
-
-          const incomingChatId = String(rawPeerId || "");
-          if (!isChatAllowed(incomingChatId)) return;
-
-          const msgServerMs = ev.message?.date ? Number(ev.message.date) * 1000 : Date.now();
-          const effectiveMs = Math.abs(Date.now() - msgServerMs) < 120000 ? Date.now() : msgServerMs;
-
-          const parsed = parseABAPayWay(rawMessage, effectiveMs);
-          if (!parsed) return;
-
-          await saveParsedPaymentToFirestore(parsed, incomingChatId, effectiveMs);
-        } catch (err) {}
-      }, new NewMessage({}));
-
-      // RAW MTPROTO UPDATE FALLBACK
-      client.addEventHandler(async (update) => {
-        try {
-          if (isShuttingDown) return;
-          const msgObj = update?.message || update?.newMessage?.message;
-          const rawText = typeof msgObj === "string" ? msgObj : msgObj?.message || msgObj?.text || "";
-          if (!rawText) return;
-
-          const peer = msgObj?.peerId || update?.peerId;
-          const rawPeerId = peer?.channelId
-            ? `-100${peer.channelId}`
-            : peer?.chatId
-            ? `-${peer.chatId}`
-            : "";
-
-          if (!isChatAllowed(rawPeerId)) return;
-
-          const msgServerMs = msgObj?.date ? Number(msgObj.date) * 1000 : Date.now();
-          const effectiveMs = Math.abs(Date.now() - msgServerMs) < 120000 ? Date.now() : msgServerMs;
-
-          const parsed = parseABAPayWay(rawText, effectiveMs);
-          if (!parsed) return;
-
-          await saveParsedPaymentToFirestore(parsed, rawPeerId, effectiveMs);
-        } catch (err) {}
-      });
-
-      // SAFETY-NET HISTORY SWEEP (Every 15s to prevent FLOOD_WAIT while catching any missed messages)
-      let cachedTargetDialogs = [];
-      let isSweeping = false;
-
-      async function syncRecentGroupHistory(isInitialBoot = false) {
-        if (isSweeping || isShuttingDown || !client) return;
-        isSweeping = true;
-        try {
-          const now = Date.now();
-          if (isInitialBoot || cachedTargetDialogs.length === 0 || now - lastDialogRefreshMs > 180000) {
-            const dialogs = await client.getDialogs({ limit: 100 });
-            cachedTargetDialogs = dialogs.filter((d) => {
-              const dialogIdStr = String(d.id || "");
-              return (d.isGroup || d.isChannel) && isChatAllowed(dialogIdStr);
-            });
-            lastDialogRefreshMs = now;
-            if (isInitialBoot) {
-              console.log(
-                `📡 Active Dialog Sweep strictly locked onto ${cachedTargetDialogs.length} Whitelisted Group(s):`,
-                cachedTargetDialogs.map((d) => `${d.title} (${d.id})`).join(" | ")
-              );
-            }
-          }
-
-          await Promise.all(
-            cachedTargetDialogs.map(async (d) => {
-              try {
-                if (isShuttingDown || !client) return;
-                const dialogIdStr = String(d.id || "");
-                if (!isChatAllowed(dialogIdStr)) return;
-
-                const messages = await client.getMessages(d.entity, { limit: isInitialBoot ? 12 : 4 });
-                for (const msg of messages) {
-                  const text = msg?.message || msg?.text || "";
-                  if (!text) continue;
-                  const msgServerMs = msg.date ? Number(msg.date) * 1000 : Date.now();
-                  const effectiveMs = Math.abs(Date.now() - msgServerMs) < 120000 ? Date.now() : msgServerMs;
-                  const parsed = parseABAPayWay(text, effectiveMs);
-                  if (parsed) {
-                    await saveParsedPaymentToFirestore(parsed, dialogIdStr, effectiveMs);
-                  }
-                }
-              } catch (innerErr) {}
-            })
-          );
-        } catch (err) {
-          const wasFatal = await handleFatalAuthError(err);
-          if (!wasFatal && !/RPCError|INTERNAL|FLOOD/i.test(err.message || "")) {
-            console.warn("History sweep warning:", err.message || err);
-          }
-        } finally {
-          isSweeping = false;
-        }
-      }
-
-      await syncRecentGroupHistory(true);
-      sweepInterval = setInterval(() => syncRecentGroupHistory(false), 15000);
-      heartbeatInterval = setInterval(() => prewarmFirestoreChannel(false), 45000);
-    } catch (connectErr) {
-      const handled = await handleFatalAuthError(connectErr);
-      if (!handled) {
-        console.error("Telegram connection error:", connectErr.message || connectErr);
-        await publishListenerStatus("ERROR", connectErr.message || String(connectErr));
-      }
+      await acquireSingleActiveLease();
+      break;
+    } catch (e) {
+      console.warn("Could not reach Firestore to take the lease, trying again in 10s:", e.message || e);
+      await wait(10000);
     }
+  }
+
+  let retryDelayMs = Number(process.env.RETRY_MS || 5000);
+  while (!isShuttingDown && !isSessionRevoked) {
+    const startedAt = Date.now();
+    try {
+      await runTelegramSession();
+    } catch (err) {
+      if (isShuttingDown || (await handleFatalAuthError(err))) break;
+      console.error("Telegram connection error:", err.message || err);
+      await publishListenerStatus("RECONNECTING", err.message || String(err));
+    }
+    if (isShuttingDown || isSessionRevoked) break;
+    await closeTelegramSession();
+    if (Date.now() - startedAt > 10 * 60 * 1000) retryDelayMs = 5000; // it had been working: start again quickly
+    console.log(`🔄 Connecting to Telegram again in ${Math.round(retryDelayMs / 1000)}s...`);
+    await wait(retryDelayMs);
+    retryDelayMs = Math.min(retryDelayMs * 2, 2 * 60 * 1000);
   }
 }
