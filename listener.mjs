@@ -1,5 +1,5 @@
 /**
- * ABA PayWay Telegram Group Listener Bridge — Strict Whitelist & Zero-Overlap Edition v2.5 (listener.mjs)
+ * ABA PayWay Telegram Group Listener Bridge — Strict Whitelist & Zero-Overlap Edition v2.6 (listener.mjs)
  * Synchronized 1:1 with Solaris Cafe `index.html` Application Workspace.
  *
  * Root-Cause Fixes for Render `RPCError: 406: AUTH_KEY_DUPLICATED`:
@@ -26,6 +26,12 @@
  *   9. Payment messages must come from the PayWay bot. A copied or typed message in the group is ignored.
  *  10. Payment times are read as Cambodia time (UTC+7) on any server.
  *
+ * New in v2.6 (faster):
+ *  11. The safety check of the groups runs every 5s, and every 2.5s while a KHQR bill is open at a counter (before: 15s).
+ *      If Telegram asks us to slow down, it waits as long as Telegram says and then checks every 15s for 10 minutes.
+ *  12. A frozen Telegram connection is noticed after about 45s (before: 4 minutes). One stuck request no longer blocks the next check.
+ *  13. The log shows how old the bank message was when it was saved, so a slow step is easy to find.
+ *
  * Optional environment variables:
  *   PAYWAY_BOT_USERNAME   default PayWayByABA_bot
  *   PAYWAY_SENDER_CHECK   set to "off" to accept payment messages from anyone (not recommended)
@@ -40,7 +46,7 @@ import { initializeApp, applicationDefault, cert } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 
 const INSTANCE_ID = `${process.env.RENDER_INSTANCE_ID || "local"}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
-const LISTENER_VERSION = "v2.5-zero-overlap";
+const LISTENER_VERSION = "v2.6-fast";
 
 // 1. Initialize Firebase Admin SDK (Cloud Env or Local serviceAccountKey.json)
 const serviceAccountEnv =
@@ -196,7 +202,7 @@ function isSenderTrusted(message, chatIdStr) {
   }
   if (chatsWithPaywayBot.has(chat)) {
     const key = `${chat}:${message?.id}`;
-    if (blockedMessageKeys.has(key)) return false; // the sweep sees the same message again every 15s
+    if (blockedMessageKeys.has(key)) return false; // the sweep sees the same message again and again
     blockedMessageKeys.add(key);
     if (blockedMessageKeys.size > 500) blockedMessageKeys.delete(blockedMessageKeys.values().next().value);
     blockedMessageCount++;
@@ -477,7 +483,7 @@ function parseABAPayWay(raw, msgDateMs = Date.now()) {
 }
 
 // 8. Lock-First Parallel Dual-Write to Firestore (`aba_payments` + `system_settings/aba_live_feed`)
-async function saveParsedPaymentToFirestore(parsed, chatIdStr, msgDateMs = Date.now()) {
+async function saveParsedPaymentToFirestore(parsed, chatIdStr, msgDateMs = Date.now(), telegramSentMs = 0, foundBy = "push") {
   if (!parsed || !parsed.trxId) return false;
   if (!isChatAllowed(chatIdStr)) return false;
 
@@ -501,6 +507,9 @@ async function saveParsedPaymentToFirestore(parsed, chatIdStr, msgDateMs = Date.
     ...parsed,
     chatId: cleanChatId,
     receivedAt: effectiveReceivedAt,
+    telegramSentAt: telegramSentMs || null,
+    savedAt: Date.now(),
+    foundBy,
     claimedByOrderId: null,
   };
 
@@ -509,7 +518,7 @@ async function saveParsedPaymentToFirestore(parsed, chatIdStr, msgDateMs = Date.
     await db.collection("aba_payments").doc(trxId).create(docPayload);
   } catch (e) {
     if (e.code === 6 || /ALREADY_EXISTS/i.test(String(e.message || ""))) return false; // saved earlier: nothing to do
-    savedTrxMemory.delete(trxId); // the 15s sweep will try again
+    savedTrxMemory.delete(trxId); // the next check will try again
     console.error("Firestore write error:", e.message || e);
     return false;
   }
@@ -520,7 +529,7 @@ async function saveParsedPaymentToFirestore(parsed, chatIdStr, msgDateMs = Date.
 
   const elapsedMs = Math.round(performance.now() - writeStartMs);
   console.log(
-    `⚡ [ABA VERIFIED -> CLOUD in ${elapsedMs}ms] Chat: ${cleanChatId} | Trx: ${trxId} | ${parsed.currency} ${parsed.amount} | ${parsed.payerName} (${parsed.maskedAccount}) via ${parsed.paymentChannel} [${parsed.sourceBank}] at ${parsed.merchantName} | APV: ${parsed.apv}`
+    `⚡ [ABA VERIFIED -> CLOUD in ${elapsedMs}ms, by ${foundBy}, bank message was ${telegramSentMs ? ((docPayload.savedAt - telegramSentMs) / 1000).toFixed(1) : "?"}s old] Chat: ${cleanChatId} | Trx: ${trxId} | ${parsed.currency} ${parsed.amount} | ${parsed.payerName} (${parsed.maskedAccount}) via ${parsed.paymentChannel} [${parsed.sourceBank}] at ${parsed.merchantName} | APV: ${parsed.apv}`
   );
 
   // 2) The live feed: only the newest 35. `mergeFields` replaces the whole list; `merge: true` kept every old payment forever.
@@ -700,8 +709,11 @@ const apiId = Number(process.env.TG_API_ID);
 const apiHash = String(process.env.TG_API_HASH || "").trim();
 const sessionStr = String(process.env.TG_SESSION || "").trim();
 
-const SWEEP_MS = Number(process.env.SWEEP_MS || 15000);
-const SILENT_LIMIT_MS = Number(process.env.SILENT_LIMIT_MS || 4 * 60 * 1000);
+const SWEEP_MS = Number(process.env.SWEEP_MS || 5000); // normal safety check
+const FAST_SWEEP_MS = Math.min(SWEEP_MS, Number(process.env.FAST_SWEEP_MS || 2500)); // while a KHQR bill is open at a counter
+const SLOW_SWEEP_MS = Math.max(SWEEP_MS, 15000); // after Telegram asked us to slow down
+const REQUEST_LIMIT_MS = 8000;
+const SILENT_LIMIT_MS = Number(process.env.SILENT_LIMIT_MS || 45000);
 const HEARTBEAT_MS = 5 * 60 * 1000;
 
 // A message counts as "now" when it is less than 2 minutes old, otherwise its own time is used
@@ -710,13 +722,43 @@ function effectiveMessageMs(dateSeconds) {
   return Math.abs(Date.now() - serverMs) < 120000 ? Date.now() : serverMs;
 }
 
-async function handleIncomingMessage(message, chatIdStr) {
+// Knows which counters show a KHQR bill now, so the listener checks faster exactly while a customer is paying
+let openBills = [];
+function watchOpenBills() {
+  if (isShuttingDown) return;
+  db.collection("system_settings")
+    .where("status", "==", "ACTIVE")
+    .onSnapshot(
+      (snap) => {
+        openBills = snap.docs.filter((d) => d.id.startsWith("khqr_display_")).map((d) => Number(d.data().expiresAt) || 0);
+      },
+      (e) => {
+        console.warn("Open bill watch warning:", e.message || e);
+        openBills = [];
+        setTimeout(watchOpenBills, 60000);
+      }
+    );
+}
+const isBillOpen = () => openBills.some((expiresAt) => Date.now() < expiresAt + 90000);
+
+// A request that Telegram never answers must not block the next check
+function withTimeLimit(promise, ms = REQUEST_LIMIT_MS) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`No answer from Telegram within ${ms / 1000}s`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function handleIncomingMessage(message, chatIdStr, foundBy = "push") {
   const text = message?.message || message?.text || "";
   if (!text || typeof text !== "string" || !isChatAllowed(chatIdStr)) return;
   const effectiveMs = effectiveMessageMs(message.date);
   const parsed = parseABAPayWay(text, effectiveMs);
   if (!parsed || !isSenderTrusted(message, chatIdStr)) return;
-  await saveParsedPaymentToFirestore(parsed, chatIdStr, effectiveMs);
+  await saveParsedPaymentToFirestore(parsed, chatIdStr, effectiveMs, message.date ? Number(message.date) * 1000 : 0, foundBy);
 }
 
 async function runTelegramSession() {
@@ -727,6 +769,7 @@ async function runTelegramSession() {
     useWSS: false,
   });
   client = session;
+  session.floodSleepThreshold = 0; // a "slow down" answer is handled below instead of silently blocking the check
   session.setLogLevel("error");
 
   await session.connect();
@@ -788,9 +831,21 @@ async function runTelegramSession() {
     }
   });
 
-  // SAFETY-NET HISTORY SWEEP (Every 15s to prevent FLOOD_WAIT while catching any missed messages)
+  // SAFETY-NET HISTORY SWEEP (catches any message that Telegram did not push)
   let cachedTargetDialogs = [];
   let isSweeping = false;
+  let pausedUntil = 0; // Telegram said: wait
+  let slowUntil = 0;
+
+  function noteFloodWait(err) {
+    const seconds = Number(err?.seconds) || Number((String(err?.errorMessage || err?.message || "").match(/FLOOD_WAIT_(\d+)/) || [])[1]) || 0;
+    if (!seconds) return false;
+    lastTelegramOkMs = Date.now() + seconds * 1000; // it did answer: this is not a dead connection
+    pausedUntil = Math.max(pausedUntil, Date.now() + seconds * 1000 + 500);
+    slowUntil = Math.max(slowUntil, pausedUntil + 10 * 60 * 1000);
+    console.warn(`🐢 Telegram asks to wait ${seconds}s. New payments still arrive by push; checks are slower for 10 minutes.`);
+    return true;
+  }
 
   async function syncRecentGroupHistory(isInitialBoot = false) {
     if (isSweeping || isShuttingDown || client !== session) return;
@@ -798,7 +853,7 @@ async function runTelegramSession() {
     try {
       const now = Date.now();
       if (isInitialBoot || cachedTargetDialogs.length === 0 || now - lastDialogRefreshMs > 180000) {
-        const dialogs = await session.getDialogs({ limit: 100 });
+        const dialogs = await withTimeLimit(session.getDialogs({ limit: 100 }), 15000);
         cachedTargetDialogs = dialogs.filter((d) => {
           const dialogIdStr = String(d.id || "");
           return (d.isGroup || d.isChannel) && isChatAllowed(dialogIdStr);
@@ -819,29 +874,37 @@ async function runTelegramSession() {
             if (isShuttingDown || client !== session) return;
             const dialogIdStr = String(d.id || "");
             // The first sweep looks further back, to catch payments that arrived while the listener was off
-            const messages = await session.getMessages(d.entity, { limit: isInitialBoot ? 30 : 8 });
+            const messages = await withTimeLimit(session.getMessages(d.entity, { limit: isInitialBoot ? 30 : 8 }));
             lastTelegramOkMs = Date.now();
             // First learn whether the real PayWay bot posts in this group, then judge the messages
             if (messages.some(isFromPaywayBot)) chatsWithPaywayBot.add(normalizeChatId(dialogIdStr));
-            for (const msg of messages) await handleIncomingMessage(msg, dialogIdStr);
+            for (const msg of messages) await handleIncomingMessage(msg, dialogIdStr, "check");
           } catch (innerErr) {
-            if (await handleFatalAuthError(innerErr)) return;
+            if (noteFloodWait(innerErr) || (await handleFatalAuthError(innerErr))) return;
             console.warn(`Sweep warning (${d.title}):`, innerErr.message || innerErr);
           }
         })
       );
     } catch (err) {
-      const wasFatal = await handleFatalAuthError(err);
-      if (!wasFatal) console.warn("History sweep warning:", err.message || err);
+      const wasHandled = noteFloodWait(err) || (await handleFatalAuthError(err));
+      if (!wasHandled) console.warn("History sweep warning:", err.message || err);
     } finally {
       isSweeping = false;
     }
   }
 
   syncRecentGroupHistory(true);
-  sweepInterval = setInterval(() => syncRecentGroupHistory(false), SWEEP_MS);
+  let lastSweepMs = Date.now();
+  sweepInterval = setInterval(() => {
+    const now = Date.now();
+    if (now < pausedUntil) return;
+    const gapMs = now < slowUntil ? SLOW_SWEEP_MS : isBillOpen() ? FAST_SWEEP_MS : SWEEP_MS;
+    if (now - lastSweepMs < gapMs - 50) return;
+    lastSweepMs = now;
+    syncRecentGroupHistory(false);
+  }, Math.min(500, FAST_SWEEP_MS));
 
-  // Telegram can stop answering without any error. If nothing worked for 4 minutes, leave and build a new connection.
+  // Telegram can stop answering without any error. If nothing worked for 45 seconds, leave and build a new connection.
   while (!isShuttingDown && !isSessionRevoked) {
     await wait(Math.min(15000, SILENT_LIMIT_MS / 4));
     if (Date.now() - lastTelegramOkMs > SILENT_LIMIT_MS) {
@@ -864,6 +927,7 @@ if (!apiId || !apiHash || !sessionStr) {
   await publishListenerStatus("ERROR", "Missing TG_API_ID, TG_API_HASH, or TG_SESSION.");
 } else {
   await Promise.all([publishListenerStatus(), syncAllowedChatIdsFromFirestore(), loadRecentPayments()]);
+  watchOpenBills();
   heartbeatInterval = setInterval(() => publishListenerStatus(), HEARTBEAT_MS);
   while (!isShuttingDown) {
     try {
