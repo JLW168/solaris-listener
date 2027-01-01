@@ -25,7 +25,6 @@
  *      and a connection that has gone silent is rebuilt.
  *   9. Payment messages must come from the PayWay bot. A copied or typed message in the group is ignored.
  *  10. Payment times are read as Cambodia time (UTC+7) on any server.
- *
  * New in v2.6 (faster):
  *  11. The safety check of the groups runs every 5s, and every 2.5s while a KHQR bill is open at a counter (before: 15s).
  *      If Telegram asks us to slow down, it waits as long as Telegram says and then checks every 15s for 10 minutes.
